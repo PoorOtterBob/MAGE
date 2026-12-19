@@ -32,7 +32,9 @@ class MAGE(BaseModel):
                                               topk=self.args.topk)
         # self.ffn = SwiGLU_FFN(self.args.model_dim, self.args.model_dim)
 
-    def forward(self, x, label=None, bias=[0, 0, 0]):
+    def forward(self, x, label=None, bias=None):
+        if bias is None:
+            bias = (0, 0, 0)
         prompt = self.prompt(x)
         h = x = self.encoder(self.channel_compress(x)) + prompt
         x, topk_indices1 = self.backbone1(x, bias[0])
@@ -124,7 +126,8 @@ class MAGE_Block(nn.Module):
 
         mask = torch.zeros_like(route, dtype=torch.bool).scatter_(-1, topk_indices, 1)
 
-        route_mask = self.normer(F.sigmoid(route + mask.log()))
+        masked_route = torch.where(mask, route, torch.full_like(route, float('-inf')))
+        route_mask = self.normer(F.sigmoid(masked_route))
         
         # return route_mask + (route - route.detach()), topk_indices
         return route_mask, topk_indices
@@ -141,13 +144,15 @@ class MAGE_Block(nn.Module):
         x = torch.einsum('kid, kbdf -> kbif', torch.softmax(self.E1, dim=-1), x)
         x = torch.einsum('bik, kbif -> bif', route, x)'''
         route, topk_indices = self.selector(x, bias)
-        x = torch.einsum('bik, e, ekid, ekdj, bjf, fc -> bic', 
-                         route,
-                         self.cal_coefficient(),
-                         torch.softmax(self.E1, dim=-1),
-                         torch.softmax(self.E2, dim=-1),
-                         x,
-                         self.cal_outer())
+        # Contract in explicit O(K * N * d) order so no N x N graph is materialized.
+        coeff = self.cal_coefficient()
+        e1 = torch.softmax(self.E1, dim=-1)
+        e2 = torch.softmax(self.E2, dim=-1)
+        h = torch.einsum('ekdj, bjf -> ekbdf', e2, x)
+        h = torch.einsum('ekid, ekbdf -> ekbif', e1, h)
+        h = torch.einsum('e, ekbif -> kbif', coeff, h)
+        h = torch.einsum('bik, kbif -> bif', route, h)
+        x = h @ self.cal_outer()
         return x, topk_indices # self.outer(x) # x
     
 
@@ -256,5 +261,6 @@ class Prompt_Pool(nn.Module):
     def forward(self, temporal):
         prompt = 0
         for i in range(len(self.pool)):
-            prompt += self.pool[i]((temporal[:, -1, :, i+self.feature_dim] * self.denorm[i]).long())
+            idx = (temporal[:, -1, :, i + self.feature_dim] * self.denorm[i]).long().clamp(0, self.denorm[i] - 1)
+            prompt += self.pool[i](idx)
         return prompt + self.spatial_prompt
